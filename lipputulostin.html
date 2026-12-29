@@ -65,6 +65,7 @@
     <input id="footer">
     <label for="printer">Tulostin</label>
     <select id="printer" style="width:100%;font-size:18px;padding:12px;border:1px solid #ccc;border-radius:10px;background:#fff;">
+      <option value="usb">Citizen USB suoraan (ei sovellusta)</option>
       <option value="rawbt">Citizen / ESC/POS (RawBT-sovellus)</option>
       <option value="star">Star SM-L200 (PassPRNT-sovellus)</option>
     </select>
@@ -93,12 +94,14 @@
   </div>
 
   <p class="hint" id="printHint"></p>
+  <div class="msg" id="status" style="color:#0a7a2f"></div>
+  <button type="button" id="forgetUsb" class="small" style="display:none">Unohda USB-tulostin</button>
   <div class="msg" id="msg">Jos tulostussovellus ei auennut, paina alla olevaa linkkiä:</div>
   <a class="fallback" id="fallback" target="_top">Avaa tulostussovellus</a>
 </main>
 
 <div class="bar"><div class="bar-inner">
-  <input class="qty" id="qty" type="number" min="1" max="10" value="1" inputmode="numeric" aria-label="Kappalemäärä">
+  <input class="qty" id="qty" type="number" min="1" max="20" value="1" inputmode="numeric" aria-label="Kappalemäärä">
   <button class="print" id="print">Tulosta</button>
 </div></div>
 
@@ -144,7 +147,7 @@ function loadFields() {
   $("footer").value = store.get("footer", DEFAULTS.footer);
   $("secret").value = store.get("secret", "");
   $("margin").value = store.get("margin", 20);
-  $("printer").value = store.get("printer", "rawbt");
+  $("printer").value = store.get("printer2", "usb");
   $("paper").value = store.get("paper", "80");
   $("movie").value = store.get("lastMovie", "");
   $("date").value = todayISO();
@@ -343,8 +346,12 @@ function toBase64(bytes) {
 
 function updatePreview() {
   const p = $("preview");
-  const rawbt = $("printer").value === "rawbt";
-  $("printHint").textContent = rawbt
+  const mode = $("printer").value;
+  const rawbt = mode !== "star";
+  $("forgetUsb").style.display = mode === "usb" ? "inline-block" : "none";
+  $("printHint").textContent = mode === "usb"
+    ? "Tulostus suoraan USB-tulostimelle Chromesta. Ensimmäisellä kerralla valitse listasta Citizen. Esikatselu näyttää täsmälleen tulostettavan kuvan."
+    : mode === "rawbt"
     ? "Tulostus RawBT-sovelluksen kautta. Esikatselu näyttää täsmälleen tulostettavan kuvan."
     : "Tulostus vaatii Star PassPRNT -sovelluksen, jossa tulostimeksi on valittu SM-L200.";
   if (rawbt) {
@@ -376,8 +383,51 @@ function saveFields() {
   store.set("footer", $("footer").value);
   store.set("secret", $("secret").value);
   store.set("margin", $("margin").value);
-  store.set("printer", $("printer").value);
+  store.set("printer2", $("printer").value);
   store.set("paper", $("paper").value);
+}
+
+/* ---------- Suora USB-tulostus (WebUSB) ---------- */
+let usbBusy = false;
+function findOut(dev) {
+  let best = null;
+  for (const itf of dev.configuration.interfaces) {
+    for (const alt of itf.alternates) {
+      const ep = alt.endpoints.find(e => e.direction === "out" && e.type === "bulk");
+      if (!ep) continue;
+      const cand = { itf: itf.interfaceNumber, alt: alt.alternateSetting, ep: ep.endpointNumber, cls: alt.interfaceClass };
+      if (cand.cls === 7) return cand;            // tulostinluokka ensisijaisesti
+      if (!best) best = cand;
+    }
+  }
+  return best;
+}
+async function usbPrint(bytes) {
+  if (!navigator.usb) throw new Error("Tämä selain ei tue suoraa USB-tulostusta. Käytä Chromea.");
+  let dev = (await navigator.usb.getDevices())[0];
+  if (!dev) dev = await navigator.usb.requestDevice({ filters: [] });
+  await dev.open();
+  try {
+    if (dev.configuration === null) await dev.selectConfiguration(1);
+    const o = findOut(dev);
+    if (!o) throw new Error("Laitteesta ei löytynyt tulostusliitäntää. Valitsitko varmasti tulostimen?");
+    await dev.claimInterface(o.itf);
+    if (o.alt) await dev.selectAlternateInterface(o.itf, o.alt);
+    for (let i = 0; i < bytes.length; i += 16384) {
+      const r = await dev.transferOut(o.ep, bytes.subarray(i, i + 16384));
+      if (r.status !== "ok") throw new Error("Tulostin ei ottanut dataa vastaan (" + r.status + ").");
+    }
+    await dev.releaseInterface(o.itf);
+  } finally {
+    try { await dev.close(); } catch (e) {}
+  }
+}
+function usbErrorText(e) {
+  const n = e && e.name, m = (e && e.message) || String(e);
+  if (n === "NotFoundError") return "Tulostinta ei valittu. Paina Tulosta ja valitse listasta Citizen. Jos listaa ei tule, tarkista USB-kaapeli ja että tulostin on päällä.";
+  if (n === "SecurityError" || n === "NetworkError" || /claim|busy|access/i.test(m))
+    return "Tulostin on toisen sovelluksen käytössä. Sulje RawBT kokonaan ja irrota ja kytke USB-kaapeli uudelleen. Jos Android kysyy, millä sovelluksella laite avataan, älä valitse RawBT:tä oletukseksi.";
+  return "Tulostus epäonnistui: " + m;
 }
 
 function print() {
@@ -390,9 +440,29 @@ function print() {
     renderMovieList();
   }
   saveFields();
-  const copies = Math.max(1, Math.min(10, parseInt($("qty").value, 10) || 1));
+  const copies = Math.max(1, Math.min(20, parseInt($("qty").value, 10) || 1));
   const iso = $("date").value;
   const start = counterFor(iso) + 1;
+  $("msg").style.display = "none"; $("fallback").style.display = "none"; $("status").style.display = "none";
+
+  if ($("printer").value === "usb") {
+    if (usbBusy) return;
+    usbBusy = true;
+    const btn = $("print"); btn.textContent = "Tulostetaan…"; btn.disabled = true;
+    const bytes = escposTickets(start, copies);
+    usbPrint(bytes).then(() => {
+      setCounter(iso, start + copies - 1);
+      updatePreview();
+      $("status").textContent = "Tulostettu ✓ (" + copies + " kpl, nro " + start + (copies > 1 ? "–" + (start + copies - 1) : "") + ")";
+      $("status").style.display = "block";
+    }).catch(e => {
+      $("msg").textContent = usbErrorText(e);
+      $("msg").style.display = "block";
+    }).finally(() => {
+      usbBusy = false; btn.textContent = "Tulosta"; btn.disabled = false;
+    });
+    return;
+  }
   let url;
   if ($("printer").value === "rawbt") {
     const b64 = toBase64(escposTickets(start, copies));
@@ -429,6 +499,11 @@ function print() {
 }
 
 $("printer").addEventListener("change", () => { saveFields(); updatePreview(); });
+$("forgetUsb").addEventListener("click", async () => {
+  try { for (const d of await navigator.usb.getDevices()) await d.forget(); } catch (e) {}
+  $("status").textContent = "USB-tulostin unohdettu. Seuraavalla tulostuksella valitset sen uudelleen.";
+  $("status").style.display = "block";
+});
 $("paper").addEventListener("change", () => { saveFields(); updatePreview(); });
 ["movie","date","time","title","prices","footer","secret","margin"].forEach(id => $(id).addEventListener("input", () => { saveFields(); updatePreview(); }));
 $("print").addEventListener("click", print);
