@@ -63,6 +63,11 @@
     <textarea id="prices"></textarea>
     <label for="footer">Alateksti QR-koodin yllä</label>
     <input id="footer">
+    <label for="printer">Tulostin</label>
+    <select id="printer" style="width:100%;font-size:18px;padding:12px;border:1px solid #ccc;border-radius:10px;background:#fff;">
+      <option value="rawbt">Citizen / ESC/POS (RawBT-sovellus)</option>
+      <option value="star">Star SM-L200 (PassPRNT-sovellus)</option>
+    </select>
     <label for="margin">Oikea reunus (px) – suurenna, jos oikea reuna leikkautuu</label>
     <input id="margin" type="number" inputmode="numeric" min="0" max="120">
     <label for="secret">Salainen sana päivän tunnukseen (valinnainen)</label>
@@ -82,13 +87,13 @@
     <div class="paper"><div class="paper-inner" id="preview"></div></div>
   </div>
 
-  <p class="hint">Tulostus vaatii Star PassPRNT -sovelluksen, jossa tulostimeksi on valittu SM-L200.</p>
-  <div class="msg" id="msg">Jos PassPRNT ei auennut, paina alla olevaa linkkiä:</div>
-  <a class="fallback" id="fallback" target="_top">Avaa PassPRNT</a>
+  <p class="hint" id="printHint"></p>
+  <div class="msg" id="msg">Jos tulostussovellus ei auennut, paina alla olevaa linkkiä:</div>
+  <a class="fallback" id="fallback" target="_top">Avaa tulostussovellus</a>
 </main>
 
 <div class="bar"><div class="bar-inner">
-  <input class="qty" id="qty" type="number" min="1" max="20" value="1" inputmode="numeric" aria-label="Kappalemäärä">
+  <input class="qty" id="qty" type="number" min="1" max="10" value="1" inputmode="numeric" aria-label="Kappalemäärä">
   <button class="print" id="print">Tulosta</button>
 </div></div>
 
@@ -134,6 +139,7 @@ function loadFields() {
   $("footer").value = store.get("footer", DEFAULTS.footer);
   $("secret").value = store.get("secret", "");
   $("margin").value = store.get("margin", 20);
+  $("printer").value = store.get("printer", "rawbt");
   $("movie").value = store.get("lastMovie", "");
   $("date").value = todayISO();
   renderMovieList();
@@ -190,8 +196,153 @@ function ticketDocument(startNum, copies) {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=384"><style>${ticketCss()}</style></head><body>${parts.join('<div class="cut"></div>')}<div class="end"></div></body></html>`;
 }
 
+/* ---------- Citizen / ESC/POS: piirretään lippu kuvaksi ja lähetetään RawBT:lle ---------- */
+const qrImg = new Image();
+let qrReady = false;
+qrImg.onload = () => { qrReady = true; updatePreview(); };
+qrImg.src = QR_SRC;
+const FONT = '"Roboto","DejaVu Sans",Arial,sans-serif';
+
+function wrapText(ctx, text, maxW) {
+  const out = [];
+  for (const para of String(text).split("\n")) {
+    let line = "";
+    for (const word of para.split(/\s+/).filter(Boolean)) {
+      const test = line ? line + " " + word : word;
+      if (ctx.measureText(test).width <= maxW) { line = test; continue; }
+      if (line) out.push(line);
+      line = "";
+      let w = word;
+      while (ctx.measureText(w).width > maxW && w.length > 1) {
+        let i = w.length - 1;
+        while (i > 1 && ctx.measureText(w.slice(0, i)).width > maxW) i--;
+        out.push(w.slice(0, i)); w = w.slice(i);
+      }
+      line = w;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+function renderTicketCanvas(num) {
+  const W = 384, L = 4, R = W - rightMargin(), CW = R - L, MID = (L + R) / 2;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = 3000;
+  const x = c.getContext("2d");
+  x.fillStyle = "#fff"; x.fillRect(0, 0, W, c.height);
+  x.fillStyle = "#000"; x.strokeStyle = "#000";
+  let y = 6;
+  const block = (text, size, bold, align, lh) => {
+    x.font = (bold ? "bold " : "") + size + "px " + FONT;
+    x.textAlign = align;
+    for (const ln of wrapText(x, text, CW)) {
+      x.fillText(ln, align === "center" ? MID : L, y + Math.round(size * 0.95));
+      y += Math.round(size * lh);
+    }
+  };
+  const kv = (label, value) => {
+    const size = 24, lh = 30;
+    x.font = size + "px " + FONT; x.textAlign = "left";
+    x.fillText(label, L, y + 23);
+    x.font = "bold " + size + "px " + FONT; x.textAlign = "right";
+    const lines = wrapText(x, value, Math.min(220, CW - 110));
+    lines.forEach((ln, i) => x.fillText(ln, R, y + 23 + i * lh));
+    y += lines.length * lh;
+  };
+  const sep = () => {
+    y += 12;
+    x.save(); x.lineWidth = 3; x.setLineDash([8, 6]);
+    x.beginPath(); x.moveTo(L, y + 1.5); x.lineTo(R, y + 1.5); x.stroke(); x.restore();
+    y += 14;
+  };
+
+  block($("title").value.trim(), 30, true, "center", 1.15);
+  y += 10;
+  kv("Elokuva", $("movie").value.trim() || "–");
+  const time = $("time").value;
+  kv("Pvm", fiDate($("date").value) + (time ? " klo " + time : ""));
+  kv("Lippu nro", String(num));
+
+  // päivän tunnus -laatikko
+  y += 10;
+  const top = y, h = 78;
+  x.save(); x.lineWidth = 3; x.beginPath();
+  const bx = L + 1.5, by = top + 1.5, bw = CW - 3, bh = h - 3, r = 8;
+  x.moveTo(bx + r, by); x.arcTo(bx + bw, by, bx + bw, by + bh, r); x.arcTo(bx + bw, by + bh, bx, by + bh, r);
+  x.arcTo(bx, by + bh, bx, by, r); x.arcTo(bx, by, bx + bw, by, r); x.closePath(); x.stroke(); x.restore();
+  x.textAlign = "center";
+  x.font = "16px " + FONT; x.fillText("Päivän tunnus", MID, top + 22);
+  x.font = "bold 34px " + FONT; x.fillText(dayCode($("date").value, $("secret").value), MID, top + 62);
+  y = top + h;
+
+  sep();
+  $("prices").value.split("\n").map(t => t.trim()).filter(Boolean).forEach(t => block(t, 24, false, "center", 1.4));
+  sep();
+  const footer = $("footer").value.trim();
+  if (footer) { block(footer, 22, false, "center", 1.35); y += 4; }
+  if (qrReady) {
+    x.imageSmoothingEnabled = false;
+    x.drawImage(qrImg, Math.round(MID - 93), y, 186, 186);
+  }
+  y += 186 + 8;
+
+  const out = document.createElement("canvas");
+  out.width = W; out.height = y;
+  out.getContext("2d").drawImage(c, 0, 0);
+  return out;
+}
+
+function canvasToRaster(cv) {
+  const W = cv.width, H = cv.height, bpr = W / 8;
+  const px = cv.getContext("2d").getImageData(0, 0, W, H).data;
+  const bits = new Uint8Array(bpr * H);
+  for (let yy = 0; yy < H; yy++) for (let xx = 0; xx < W; xx++) {
+    const i = (yy * W + xx) * 4;
+    if (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114 < 140) bits[yy * bpr + (xx >> 3)] |= 0x80 >> (xx & 7);
+  }
+  return { bits, bpr, H };
+}
+
+function escposTickets(startNum, copies) {
+  const out = [0x1B, 0x40];                       // ESC @  alusta tulostin
+  for (let k = 0; k < copies; k++) {
+    const { bits, bpr, H } = canvasToRaster(renderTicketCanvas(startNum + k));
+    for (let y0 = 0; y0 < H; y0 += 240) {        // kuva pätkissä: GS v 0
+      const rows = Math.min(240, H - y0);
+      out.push(0x1D, 0x76, 0x30, 0x00, bpr & 255, bpr >> 8, rows & 255, rows >> 8);
+      for (let i = y0 * bpr; i < (y0 + rows) * bpr; i++) out.push(bits[i]);
+    }
+    out.push(0x1D, 0x56, 0x42, 0x40);             // GS V B  syöttö + osittainen leikkaus
+  }
+  return new Uint8Array(out);
+}
+
+function toBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
 function updatePreview() {
   const p = $("preview");
+  const rawbt = $("printer").value === "rawbt";
+  $("printHint").textContent = rawbt
+    ? "Tulostus RawBT-sovelluksen kautta. Esikatselu näyttää täsmälleen tulostettavan kuvan."
+    : "Tulostus vaatii Star PassPRNT -sovelluksen, jossa tulostimeksi on valittu SM-L200.";
+  if (rawbt) {
+    const cv = renderTicketCanvas(counterFor($("date").value) + 1);
+    cv.style.display = "block";
+    p.innerHTML = "";
+    p.appendChild(cv);
+    $("dayCode").textContent = dayCode($("date").value, $("secret").value);
+    $("sold").textContent = counterFor($("date").value);
+    const paper = p.parentElement;
+    const scale = Math.min(1, paper.clientWidth / 384);
+    p.style.transform = `scale(${scale})`;
+    paper.style.height = (cv.height * scale) + "px";
+    return;
+  }
   p.innerHTML = `<style>${ticketCss().replace(/body\{/, ".pv{")}</style><div class="pv">${ticketBody(counterFor($("date").value) + 1)}<div style="height:16px"></div></div>`;
   $("dayCode").textContent = dayCode($("date").value, $("secret").value);
   $("sold").textContent = counterFor($("date").value);
@@ -207,6 +358,7 @@ function saveFields() {
   store.set("footer", $("footer").value);
   store.set("secret", $("secret").value);
   store.set("margin", $("margin").value);
+  store.set("printer", $("printer").value);
 }
 
 function print() {
@@ -219,17 +371,23 @@ function print() {
     renderMovieList();
   }
   saveFields();
-  const copies = Math.max(1, Math.min(20, parseInt($("qty").value, 10) || 1));
+  const copies = Math.max(1, Math.min(10, parseInt($("qty").value, 10) || 1));
   const iso = $("date").value;
   const start = counterFor(iso) + 1;
-  const html = ticketDocument(start, copies);
+  let url;
+  if ($("printer").value === "rawbt") {
+    const b64 = toBase64(escposTickets(start, copies));
+    url = "intent:base64," + b64 + "#Intent;scheme=rawbt;package=ru.a402d.rawbtprinter;end;";
+  } else {
+    const html = ticketDocument(start, copies);
+    const back = location.href.split("#")[0];
+    url = "starpassprnt://v1/print/nopreview"
+      + "?size=384"
+      + "&back=" + encodeURIComponent(back)
+      + "&html=" + encodeURIComponent(html);
+  }
   setCounter(iso, start + copies - 1);
   updatePreview();
-  const back = location.href.split("#")[0];
-  const url = "starpassprnt://v1/print/nopreview"
-    + "?size=384"
-    + "&back=" + encodeURIComponent(back)
-    + "&html=" + encodeURIComponent(html);
 
   const a = $("fallback");
   a.href = url;
@@ -242,6 +400,7 @@ function print() {
   }, 1500);
 }
 
+$("printer").addEventListener("change", () => { saveFields(); updatePreview(); });
 ["movie","date","time","title","prices","footer","secret","margin"].forEach(id => $(id).addEventListener("input", () => { saveFields(); updatePreview(); }));
 $("print").addEventListener("click", print);
 $("resetCount").addEventListener("click", () => {
